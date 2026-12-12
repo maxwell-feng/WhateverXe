@@ -4839,6 +4839,7 @@ struct Display13FBPowerContext {
     Display13Panel::State panel;
     bool panelFaulted {};
     bool bootPanel {};
+    bool panelClockABI {},retainedPanelClock {};
     OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
     // A physical boot panel carries this obligation independently of the
     // firmware link's fastset eligibility. Only a stopped plain-link check
@@ -5734,6 +5735,14 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
         KernelPatcher::RouteRequest route(symbol,wrapBootModeCompare,orgBootModeCompare);
         if(known && patcher.routeMultiple(index,&route,1,address,size))bootModeCaller=address+0x4fca6;
         IORegistryEntry::getRegistryRoot()->setProperty("WEXBootLinkHookReady",bool(bootModeCaller));
+        // The controller fields below are private to this exact framebuffer build.
+        const uint8_t uuid[]={0x1b,0,0,0,24,0,0,0,0xb6,0x07,0x87,0x43,0xf7,0x95,0x32,0x02,
+                              0xa5,0x5e,0xea,0x69,0x0f,0xa4,0x09,0x49};
+        const uint8_t exits[]={0x48,0xff,5,0x77,4,9,0,0xeb,0x63,0x48,0xff,5,0x76,4,9,0,0xeb,0x5a,
+                               0x48,0xff,5,0x75,4,9,0};
+        display13FBPower.panelClockABI=known && bootModeCaller==address+0x4fca6 && size>=0xdf690 &&
+           !memcmp(reinterpret_cast<const void *>(address+1624),uuid,sizeof(uuid)) &&
+           !memcmp(reinterpret_cast<const void *>(address+0x4f142),exits,sizeof(exits));
         patcher.clearError();
     }
     if(adlnOutputWiring.panel)processDisplay13Panel(patcher,index,address,size);
@@ -7385,6 +7394,50 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
     return true;
 }
 
+#ifdef KERNEL
+namespace Hi10Clock {
+constexpr uint64_t pixelHz=355500000, currentHz=358400000, maximumHz=1305600000;
+
+// Caller holds the display owner lock and the active boot path. No MMIO writes.
+// HSW_AUD_PIN_ELD_CP_VLD bits follow Linux i915 intel_audio_regs.h.
+// One unscaled 32-bit primary plus cursor: even charging both full width,
+// 2*4*355500/64 = 44438 kHz DBUF (rounded up), below 179200 kHz.
+static bool qualify(void *fb,void *path) {
+    auto &c=display13FBPower;
+    if(xelpSelectedProfile.identity!=AlderLakeN::Identity || !c.bootPanel || !c.firmwareLink ||
+       c.bridge.bootPort || c.bridge.bootPath!=reinterpret_cast<uintptr_t>(path) ||
+       c.pipe[0].memoryFramebuffer!=fb || c.pipe[0].destroyingPath || c.clockStopped ||
+       c.clockFaulted || c.watermarkFaulted || c.dbuf.faulted || c.memoryFaulted ||
+       c.bridge.state.faulted || c.bridge.state.suspended || c.restorePending ||
+       static_cast<IOService *>(fb)->getMetaClass()->getClassSize()<0x4B90)return false;
+    Display13FBBootIO io{c.map};
+    if(!io.readable(Display13Power::Driver) || !c.bridge.outputHeld(io,0,0))return false;
+    const auto wells=io.read(Display13Power::Driver);
+    if(wells==UINT32_MAX || (wells&3)!=3 || !Display13FBIRQ::powered(wells,0))return false;
+    for(unsigned pipe=1;pipe<3;++pipe) {
+        if(!(wells&(1U<<(2*(5+pipe)))))continue;
+        const auto bank=0x1000*pipe;
+        if((io.read(0x60400+bank)|io.read(0x70008+bank))&0x80000000U)return false;
+    }
+    // hwSetMode tests this byte before calling hwEnableAudio. Also reject
+    // audio output or a valid ELD already present on transcoder A.
+    if(Display13FBMemory::field<uint8_t>(fb,0x424C) || (io.read(0x650C0)&5))return false;
+    if(io.read(0x6001C)!=((2879U<<16)|1919U) || io.read(0x60000)!=((2999U<<16)|2879U) ||
+       io.read(0x6000C)!=((1974U<<16)|1919U) || io.read(0x70190)!=((1919U<<16)|2879U) ||
+       !Display13WM::supportedRGBControl(io.read(0x70180)))return false;
+    if((io.read(0x68180)|io.read(0x68280))&0x80000000U)return false;
+    for(unsigned plane=2;plane<=7;++plane)
+        if(io.read(0x70080+plane*0x100)&0x80000000U)return false;
+    Display13FBClockIO clockIO{c.map};
+    const auto live=Display13Clock::read(clockIO,display13ClockVariant());
+    if(live.refKHz!=38400 || live.nativeHz()!=currentHz || live.nativeMaxHz()!=maximumHz ||
+       Display13Clock::select(live.refKHz,pixelHz,false,display13ClockVariant())!=currentHz ||
+       io.read(Display13Power::Driver)!=wells)return false;
+    return true;
+}
+}
+#endif
+
 bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
     using namespace Display13Handoff;
     auto &c=display13FBPower;
@@ -7437,14 +7490,63 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
     const auto wanted=proposed[1];
     const bool trained=source && receiver(read,before.lanes(),panel,sink);
     const bool compatible=trained && normalize(before,sink,timing,proposed);
+#ifdef KERNEL
+    // The firmware link is already running. A maximum startup target alone
+    // should not force a full modeset on this verified unscaled eDP mode.
+    const auto &board=callbackXE->adlnOutputWiring;
+    const auto external=reinterpret_cast<bool (*)(IOService *)>(callbackXE->adlnHasExternalDisplay);
+    auto controller=static_cast<IOService *>(ctl);
+    IORecursiveLock *mutex=nullptr;
+    bool retained=false;
+    uint64_t *target=nullptr;
+    if(compatible && panel && !ddi && c.panelClockABI && board.described() &&
+       board.panel==1 && board.hdmi==2 && board.dp==0x18 &&
+       before.symbolKHz==270000 && before.lanes()==4 && ((wanted>>1)&7)==1 &&
+       (proposed[11]&0x7f)==0x24 && !(before.transConf&0x7f) &&
+       (proposed[11]^field<uint32_t>(path,0x128+0x2c))==0x24 &&
+       field<uint64_t>(timing,0x28)==Hi10Clock::pixelHz &&
+       external && callbackXE->display13FBLifecycleHooksReady &&
+       controller && controller->getMetaClass()->getClassSize()>=0x1B48 &&
+       static_cast<IOService *>(fb)->getMetaClass()->getClassSize()>=0x4B90 &&
+       !field<uint8_t>(ctl,0x1B47) &&
+       !IORegistryEntry::getRegistryRoot()->getProperty("N97FBClockSelection")) {
+        mutex=field<IORecursiveLock *>(fb,0x4220);
+        if(mutex && !IORecursiveLockTryLock(mutex))mutex=nullptr;
+        if(mutex) {
+            IOLockLock(c.lock);
+            target=reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(ctl)+0xEA0);
+            retained=owned() && !external(controller) && Hi10Clock::qualify(fb,path) &&
+                field<uint64_t>(ctl,0xE98)==Hi10Clock::currentHz &&
+                __sync_bool_compare_and_swap(target,Hi10Clock::maximumHz,Hi10Clock::currentHz);
+            IOLockUnlock(c.lock);
+            // Preserve the live TRANSCONF bits only in the candidate plan.
+            if(retained)proposed[11]&=~0x24U;
+        }
+    }
+#endif
     // Preserve native forced-update, color/SDP and scaler decisions.
-    const bool partial=compatible && !native(ctl,fb,path,proposed,timing,scaler);
+    bool partial=compatible && !native(ctl,fb,path,proposed,timing,scaler);
+#ifdef KERNEL
+    // Never overwrite a concurrent selection or retain a changed clock.
+    if(retained && (!__sync_bool_compare_and_swap(target,Hi10Clock::currentHz,Hi10Clock::maximumHz) ||
+       field<uint64_t>(ctl,0xE98)!=Hi10Clock::currentHz))partial=false;
+    if(mutex)IORecursiveLockUnlock(mutex);
+#endif
     const bool stable=partial && receiver(read,before.lanes(),panel,confirmed) &&
         sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
     IOLockLock(c.lock);
-    const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
+    bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
         !memcmp(&before,&after,sizeof(before));
+#ifdef KERNEL
+    if(same && retained)
+        same=!external(controller) && Hi10Clock::qualify(fb,path) &&
+            field<uint64_t>(ctl,0xE98)==Hi10Clock::currentHz &&
+            field<uint64_t>(ctl,0xEA0)==Hi10Clock::maximumHz;
+#endif
     const bool keep=same && prepareDisplay13RGBMode(ctl,fb,path,proposed,timing,true);
+#ifdef KERNEL
+    if(keep && retained)c.retainedPanelClock=true;
+#endif
     // normalize preserves the requested transport BPC. On a failed live
     // write retain the full native plan, with its correct MSA depth.
     if (same && !keep) static_cast<uint32_t *>(params)[3]=proposed[3];
@@ -9020,6 +9122,9 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                     if(result.status==Display13Power::Status::Complete) {
                         c.firmwarePlane=r;
                         if(dp) {
+#ifdef KERNEL
+                            c.retainedPanelClock=false;
+#endif
                             c.firmwareLink=port;
                             // Adoption owns the next plain-link DSC check, even
                             // if source/sink state disappears before comparison.
@@ -10249,11 +10354,22 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}
-	const Display13WM::Snapshot expected {
+	Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
 		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
 	};
+#ifdef KERNEL
+    if(!pipe && c.retainedPanelClock && c.firmwareLink && nativeHz==Hi10Clock::currentHz &&
+       nativeHz==targetHz && pipePixel==Hi10Clock::pixelHz &&
+       expected.primary->width==2880 && expected.primary->height==1920 &&
+       expected.primary->htotal==3000 && expected.primary->pixelHz==pipePixel &&
+       (!cursor || expected.cursor->pixelHz==pipePixel) &&
+       Display13FBMemory::field<void *>(path,0x3648)==c.firmwareLink)
+        expected.retainedTwoPpc=callbackXE->adlnHasExternalDisplay &&
+            !reinterpret_cast<bool (*)(IOService *)>(callbackXE->adlnHasExternalDisplay)(static_cast<IOService *>(c.controller)) &&
+            Hi10Clock::qualify(fb,path);
+#endif
 	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
 	return Display13WM::latch(io,expected);
 }

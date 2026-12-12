@@ -244,6 +244,7 @@ struct Snapshot {
     uint64_t pipePixelHz {};
     unsigned pipeIndex {}; // Display pipe, not physical HDMI DDI or framebuffer index.
     Display13Transcoder::Bindings transcoders;
+    bool retainedTwoPpc {}; // Only certified by the single-panel boot path.
 };
 // FlushTriggerPackets writes these native packets in append order. A flip
 // queued after WM enable may supersede the surface sampled at enable time.
@@ -287,11 +288,15 @@ inline TriggerSurfaces triggerSurfaces(const TriggerPacket *packets,uint32_t cou
 // CDCLK. An unchanged hardware-verified plan is valid at another clock when
 // every consumer still fits its bandwidth. A clock request alone is no proof.
 inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
+    // i915 v6.12 intel_pixel_rate_to_cdclk / icl_plane_min_cdclk:
+    // two pixels per CDCLK. The donor already reports twice CDCLK.
+    // Never use the boot allowance to qualify a transition to a new clock.
+    const auto limit=s.retainedTwoPpc && !s.pipeIndex && nativeHz==s.nativeClockHz ? nativeHz : nativeHz/2;
     return s.primary && s.primary->status==Status::Complete && nativeHz &&
-        s.primary->pixelHz && s.primary->pixelHz<=nativeHz/2 && s.pipePixelHz &&
-        s.pipePixelHz<=nativeHz/2 && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
+        s.primary->pixelHz && s.primary->pixelHz<=limit && s.pipePixelHz &&
+        s.pipePixelHz<=limit && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
         (!s.cursorActive || (s.cursor && s.cursor->status==Status::Complete &&
-            s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
+            s.cursor->pixelHz && s.cursor->pixelHz<=limit));
 }
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
