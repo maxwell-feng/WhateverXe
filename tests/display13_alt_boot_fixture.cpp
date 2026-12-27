@@ -124,6 +124,7 @@ struct Context {
  IOSimpleLock *tcBankLock=&simple;
  unsigned restoreEpoch=0;
  bool tcBankFaulted=false,tcSupported=false,bootAlt=false,bootPanel=false,bootDP=false;
+ bool panelClockABI=false,retainedPanelClock=false;
  bool bootPanelDSCCheckPending=false,bootPanelCMTGSecondary=false;
  bool clockFaulted=false,memoryFaulted=false,panelFaulted=false,clockStopped=false,watermarkFaulted=false,engineEnabled=false;
  struct {bool updating=false,faulted=false;} dbuf;
