@@ -31,7 +31,7 @@ inline bool samePlane(const Display13FBMemory::Readout &boot,const void *plane) 
 }
 struct Stream {
     uint32_t func {}, timings[6] {}, source {}, linkM {}, linkN {}, dataM {}, dataN {};
-    uint32_t transport {}, pll {}, mux {}, symbolKHz {}, pipeMisc {};
+    uint32_t transport {}, pll {}, mux {}, symbolKHz {}, pipeMisc {}, transConf {};
     unsigned lanes() const { return ((func>>1)&7)+1; }
 };
 
@@ -84,7 +84,7 @@ template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsign
     if(!s.symbolKHz)return false;
     s.pipeMisc=io.read(0x70030);
     if(s.pipeMisc==UINT32_MAX || (s.pipeMisc&((1U<<27)|(1U<<11))))return false;
-    uint32_t conf=0;
+    auto &conf=s.transConf;
     for(unsigned i=0;i<6;++i)
         if(!AlderLakeN::value(scratch,0x60000+4*i,s.timings[i]))return false;
     return AlderLakeN::value(scratch,0x70008,conf) && (conf&0xc0000000)==0xc0000000 &&
