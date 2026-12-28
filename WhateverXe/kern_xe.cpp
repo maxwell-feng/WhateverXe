@@ -11617,12 +11617,16 @@ static bool display13RetainedEngine(bool repair) {
 bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     auto &c=display13FBPower;
     uint64_t record[32] {},cold[12] {};Display13Power::Result result;
+#ifdef KERNEL
     auto *diagRoot=IORegistryEntry::getRegistryRoot();
     uint64_t diag[16] {1,0,0,waking,c.restorePending,c.bridge.state.suspended,c.engineEnabled,c.clockStopped,
         c.clockFaulted,c.bridge.state.faulted,c.watermarkFaulted,c.panelFaulted,c.restoreEpoch};
     const auto fail=[&](uint32_t step) {
         diag[1]=step;diagRoot->setProperty("WEXDisplay13RestoreDiag",diag,sizeof(diag));return false;
     };
+#else
+    const auto fail=[](uint32_t){return false;};
+#endif
     if(power!=c.power)return fail(1);
     if(!c.controller)return fail(2);
     if(!callbackXE->display13FBLifecycleHooksReady)return fail(3);
@@ -11652,8 +11656,10 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     const bool lost=!(driver&3) || c.bridge.state.suspended;
     if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped) {
         const bool retained=display13RetainedEngine(true);
+#ifdef KERNEL
         diag[1]=20;diag[15]=retained;
         diagRoot->setProperty("WEXDisplay13RestoreDiag",diag,sizeof(diag));
+#endif
         return retained;
     }
     if(lost && !c.restorePending) {
@@ -11716,9 +11722,11 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     display13FBPowerRecord(record,9,waking,result);
     adlnPublishPowerRecord("N97FBPowerRestore",record);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SharedResume",cold,sizeof(cold));
+#ifdef KERNEL
     diag[1]=100;diag[2]=static_cast<uint32_t>(result.status);diag[13]=result.writes;
     diag[14]=cold[6];diag[15]=ready;
     diagRoot->setProperty("WEXDisplay13RestoreDiag",diag,sizeof(diag));
+#endif
     return ready;
 }
 
@@ -11770,15 +11778,19 @@ bool XE::prepareDisplay13Wake(IOService *fb) {
             connected=sde==UINT32_MAX || north==UINT32_MAX || port.legacyHPD(sde) || port.altHPD(sde,north);
         }
     }
+#ifdef KERNEL
     uint64_t diag[22] {1,driver,needed,c.restorePending,c.bridge.state.suspended,c.engineEnabled,c.clockStopped,
         retainedEngine,restoreCalled,restoreReady,ready,pipe,connected,ddi,
         c.clockFaulted,c.watermarkFaulted,c.bridge.state.faulted,c.panelFaulted,c.restoreEpoch,0,0,0};
+#endif
     IOLockUnlock(c.lock);
     // A disconnected peer must reach native probing/teardown, not prevent
     // every other FB from waking. Only this output's live TC link is required.
     const bool portsReady=ready && connected ? restoreDisplay13Ports(controller,ddi) : true;
+#ifdef KERNEL
     diag[19]=portsReady;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13WakeDiag",diag,sizeof(diag));
+#endif
     return ready && (!connected || portsReady);
 }
 
@@ -15688,13 +15700,19 @@ bool XE::adlsCapturePanelPWM(void *controller) {
 uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing) {
  auto s=callbackXE;
  if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller)) {
+#ifdef KERNEL
   auto &c=display13FBPower;
-  uint64_t diag[]={1,controller==c.controller,c.bridge.begun,c.bridge.state.suspended,c.bridge.state.faulted,
-   c.clockFaulted,c.panelFaulted,c.engineEnabled,c.clockStopped,c.restorePending,c.clockFaulted,
-   controller ? c.bridge.pgRefs[0] : 0,controller ? c.bridge.nativeRefs(1) : 0,
-   controller && Display13FBMemory::field<void *>(controller,0xD0)!=nullptr,
-   controller ? Display13FBMemory::field<uint8_t>(controller,0xC59) : 0};
+  const uint64_t diag[]={1,static_cast<uint64_t>(controller==c.controller),static_cast<uint64_t>(c.bridge.begun),
+   static_cast<uint64_t>(c.bridge.state.suspended),static_cast<uint64_t>(c.bridge.state.faulted),
+   static_cast<uint64_t>(c.clockFaulted),static_cast<uint64_t>(c.panelFaulted),
+   static_cast<uint64_t>(c.engineEnabled),static_cast<uint64_t>(c.clockStopped),
+   static_cast<uint64_t>(c.restorePending),
+   static_cast<uint64_t>(controller ? c.bridge.pgRefs[0] : 0),
+   static_cast<uint64_t>(controller ? c.bridge.nativeRefs(1) : 0),
+   static_cast<uint64_t>(controller && Display13FBMemory::field<void *>(controller,0xD0)!=nullptr),
+   static_cast<uint64_t>(controller ? Display13FBMemory::field<uint8_t>(controller,0xC59) : 0)};
   IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13LightUpReject",diag,sizeof(diag));
+#endif
   return kIOReturnNotReady;
  }
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
