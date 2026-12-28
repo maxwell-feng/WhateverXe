@@ -15702,7 +15702,7 @@ uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void 
  if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller)) {
 #ifdef KERNEL
   auto &c=display13FBPower;
-  const uint64_t diag[]={1,static_cast<uint64_t>(controller==c.controller),static_cast<uint64_t>(c.bridge.begun),
+  uint64_t diag[]={1,static_cast<uint64_t>(controller==c.controller),static_cast<uint64_t>(c.bridge.begun),
    static_cast<uint64_t>(c.bridge.state.suspended),static_cast<uint64_t>(c.bridge.state.faulted),
    static_cast<uint64_t>(c.clockFaulted),static_cast<uint64_t>(c.panelFaulted),
    static_cast<uint64_t>(c.engineEnabled),static_cast<uint64_t>(c.clockStopped),
