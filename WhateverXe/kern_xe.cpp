@@ -11617,30 +11617,45 @@ static bool display13RetainedEngine(bool repair) {
 bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     auto &c=display13FBPower;
     uint64_t record[32] {},cold[12] {};Display13Power::Result result;
-    if(power!=c.power || !c.controller || !callbackXE->display13FBLifecycleHooksReady ||
-       !c.bridge.begun || c.bridge.state.faulted || c.clockFaulted ||
-       !Display13Power::objectAssociations(power,0x80,c.controller,0x1C20))return false;
+    auto *diagRoot=IORegistryEntry::getRegistryRoot();
+    uint64_t diag[16] {1,0,0,waking,c.restorePending,c.bridge.state.suspended,c.engineEnabled,c.clockStopped,
+        c.clockFaulted,c.bridge.state.faulted,c.watermarkFaulted,c.panelFaulted,c.restoreEpoch};
+    const auto fail=[&](uint32_t step) {
+        diag[1]=step;diagRoot->setProperty("WEXDisplay13RestoreDiag",diag,sizeof(diag));return false;
+    };
+    if(power!=c.power)return fail(1);
+    if(!c.controller)return fail(2);
+    if(!callbackXE->display13FBLifecycleHooksReady)return fail(3);
+    if(!c.bridge.begun)return fail(4);
+    if(c.bridge.state.faulted)return fail(5);
+    if(c.clockFaulted)return fail(6);
+    if(!Display13Power::objectAssociations(power,0x80,c.controller,0x1C20))return fail(7);
     // Serialize against hotplug/port work. Try-close while holding the owner
     // lock: another native callback may own the gate and be waiting for us.
     auto loop=c.workLoop;
-    if(!loop || Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)!=loop ||
-       !callbackXE->adlnWorkLoopInGate || !callbackXE->adlnWorkLoopTryClose || !callbackXE->adlnWorkLoopOpen)return false;
+    if(!loop)return fail(8);
+    if(Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)!=loop)return fail(9);
+    if(!callbackXE->adlnWorkLoopInGate || !callbackXE->adlnWorkLoopTryClose || !callbackXE->adlnWorkLoopOpen)return fail(10);
     struct Gate {
         IOWorkLoop *loop;mach_vm_address_t open;bool acquired;
         ~Gate(){if(acquired)reinterpret_cast<void (*)(IOWorkLoop *)>(open)(loop);}
     } gate{loop,callbackXE->adlnWorkLoopOpen,false};
     if(!reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(loop)) {
         gate.acquired=reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(loop);
-        if(!gate.acquired)return false;
+        if(!gate.acquired)return fail(11);
     }
     Display13FBBootIO io{c.map};
     const auto driver=io.read(Display13Power::Driver);
-    if(driver==UINT32_MAX)return false;
+    if(driver==UINT32_MAX)return fail(12);
     // The donor also restores from its low-power exit with waking=false.
     // Hardware state, not that hint, determines whether shared state was lost.
     const bool lost=!(driver&3) || c.bridge.state.suspended;
-    if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped)
-        return display13RetainedEngine(true);
+    if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped) {
+        const bool retained=display13RetainedEngine(true);
+        diag[1]=20;diag[15]=retained;
+        diagRoot->setProperty("WEXDisplay13RestoreDiag",diag,sizeof(diag));
+        return retained;
+    }
     if(lost && !c.restorePending) {
         c.firmwareLink=nullptr;c.firmwarePlane={};
         c.bridge.bootLinkRequest=c.bridge.bootAuxRequest=false;
@@ -11701,6 +11716,9 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     display13FBPowerRecord(record,9,waking,result);
     adlnPublishPowerRecord("N97FBPowerRestore",record);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SharedResume",cold,sizeof(cold));
+    diag[1]=100;diag[2]=static_cast<uint32_t>(result.status);diag[13]=result.writes;
+    diag[14]=cold[6];diag[15]=ready;
+    diagRoot->setProperty("WEXDisplay13RestoreDiag",diag,sizeof(diag));
     return ready;
 }
 
@@ -11735,9 +11753,13 @@ bool XE::prepareDisplay13Wake(IOService *fb) {
     IOLockLock(c.lock);
     if(controller!=c.controller || !c.bridge.begun){IOLockUnlock(c.lock);return true;}
     Display13FBBootIO io{c.map};const auto driver=io.read(Display13Power::Driver);
+    bool retainedEngine=false;
+    if(c.engineEnabled && !c.clockStopped)retainedEngine=display13RetainedEngine(false);
     const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3) ||
-        (c.engineEnabled && !c.clockStopped && !display13RetainedEngine(false));
-    const bool ready=driver!=UINT32_MAX && (!needed || restoreDisplay13ResourcesLocked(c.power,true));
+        (c.engineEnabled && !c.clockStopped && !retainedEngine);
+    bool restoreCalled=false,restoreReady=true;
+    if(needed){restoreCalled=true;restoreReady=restoreDisplay13ResourcesLocked(c.power,true);}
+    const bool ready=driver!=UINT32_MAX && (!needed || restoreReady);
     unsigned ddi=UINT32_MAX;bool connected=false;
     const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
     if(ready && pipe<3 && c.pipe[pipe].powerPath.binding.status==TGLFBBinding::Status::Complete) {
@@ -11748,10 +11770,16 @@ bool XE::prepareDisplay13Wake(IOService *fb) {
             connected=sde==UINT32_MAX || north==UINT32_MAX || port.legacyHPD(sde) || port.altHPD(sde,north);
         }
     }
+    uint64_t diag[22] {1,driver,needed,c.restorePending,c.bridge.state.suspended,c.engineEnabled,c.clockStopped,
+        retainedEngine,restoreCalled,restoreReady,ready,pipe,connected,ddi,
+        c.clockFaulted,c.watermarkFaulted,c.bridge.state.faulted,c.panelFaulted,c.restoreEpoch,0,0,0};
     IOLockUnlock(c.lock);
     // A disconnected peer must reach native probing/teardown, not prevent
     // every other FB from waking. Only this output's live TC link is required.
-    return ready && (!connected || restoreDisplay13Ports(controller,ddi));
+    const bool portsReady=ready && connected ? restoreDisplay13Ports(controller,ddi) : true;
+    diag[19]=portsReady;
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13WakeDiag",diag,sizeof(diag));
+    return ready && (!connected || portsReady);
 }
 
 void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
@@ -15659,7 +15687,16 @@ bool XE::adlsCapturePanelPWM(void *controller) {
 }
 uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing) {
  auto s=callbackXE;
- if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller))return kIOReturnNotReady;
+ if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller)) {
+  auto &c=display13FBPower;
+  uint64_t diag[]={1,controller==c.controller,c.bridge.begun,c.bridge.state.suspended,c.bridge.state.faulted,
+   c.clockFaulted,c.panelFaulted,c.engineEnabled,c.clockStopped,c.restorePending,c.clockFaulted,
+   controller ? c.bridge.pgRefs[0] : 0,controller ? c.bridge.nativeRefs(1) : 0,
+   controller && Display13FBMemory::field<void *>(controller,0xD0)!=nullptr,
+   controller ? Display13FBMemory::field<uint8_t>(controller,0xC59) : 0};
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13LightUpReject",diag,sizeof(diag));
+  return kIOReturnNotReady;
+ }
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
   if(!adlsCapturePanelPWM(controller))return kIOReturnNotReady;
   *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=s->adlsPanelPWM.period;

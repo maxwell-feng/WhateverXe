@@ -115,6 +115,11 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
     }
     if(busy && state==2 && result==kIOReturnSuccess)__atomic_store_n(&callbackXE->dsiWakeIncomplete,0U,__ATOMIC_RELEASE);
     recordDSIClient(fb,9,state,result);
+    uint32_t powerDiag[]={1,state,result,busy?1U:0U,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 ?
+            Display13FBMemory::field<uint32_t>(fb,0x4284) : UINT32_MAX,
+        callbackXE->dsiRuntimePower.sleeping?1U:0U};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SetPowerResult",powerDiag,sizeof(powerDiag));
     return result;
 }
 
