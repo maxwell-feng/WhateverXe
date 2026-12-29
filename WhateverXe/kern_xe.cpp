@@ -104,6 +104,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_rpcs.hpp"
+#include "kern_plane_pitch.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
 #include "kern_tgl_submit_capture.hpp"
@@ -595,6 +596,55 @@ bool tglCPSSerialize(void *,void *,OSSerialize *serializer) {
  for(unsigned i=0;i<17;++i)out[i+1]=__atomic_load_n(&tglCPSCounts[i],__ATOMIC_RELAXED);
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
+}
+// Opt-in (-wex-plane-pitch): publish each IOSurface view's own plane pitch.
+// Runs inside resource creation, before user space can map the record.
+static uintptr_t planePitchOriginal;
+static uint8_t *(*planePitchRecord)(const void *);
+static uint32_t planePitchFixed;
+static bool planePitchInitialize(void *resource,void *args,uint64_t length) {
+ const bool ok=FunctionCast(planePitchInitialize,planePitchOriginal)(resource,args,length);
+ auto view=static_cast<uint8_t *>(resource);
+ if(!ok || !view || view[0x14]!=PlanePitch::View)return ok;
+ const auto plane=*reinterpret_cast<uint32_t *>(view+0xF8);
+ auto surface=*reinterpret_cast<uint8_t **>(view+0xE0),accelerator=*reinterpret_cast<uint8_t **>(view+0x18);
+ if(!plane || !surface || !accelerator || surface[0x14]!=PlanePitch::Surface ||
+    *reinterpret_cast<uint32_t *>(accelerator+0xCE0)<PlanePitch::RecordBytes)return ok;
+ auto record=planePitchRecord(view);
+ const auto fix=PlanePitch::plan(view[0x14],surface[0x14],plane,*reinterpret_cast<uint8_t **>(surface+0x250),
+  *reinterpret_cast<uint32_t *>(surface+0x258),record);
+ if(!fix.apply)return ok;
+ PlanePitch::apply(fix,record);
+ if(__atomic_add_fetch(&planePitchFixed,1,__ATOMIC_RELAXED)==1) {
+  uint64_t first[] {1,plane,fix.pitch,fix.size};
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXPlanePitchFirst",first,sizeof(first));
+ }
+ return ok;
+}
+static bool installPlanePitch(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ const char *symbol="__ZN15IGAccelResource10initializeEP22IOAccelNewResourceArgsy";
+ const uint8_t head[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x68};
+ // mov rdi,r12; call record; mov rbx,rax; mov rdi,r14; call record; mov rcx,[r12+18]; mov edx,[rcx+CE0]
+ const uint8_t view[] {0x4C,0x89,0xE7,0xE8},surface[] {0x48,0x89,0xC3,0x4C,0x89,0xF7,0xE8};
+ const uint8_t copy[] {0x49,0x8B,0x4C,0x24,0x18,0x8B,0x91,0xE0,0x0C,0,0,0x48,0x89,0xDF,0x48,0x89,0xC6,0xE8};
+ // Only plane 0 is published: cmp qword [rbp-B8],0; jne.
+ const uint8_t onlyFirst[] {0x48,0x83,0xBD,0x48,0xFF,0xFF,0xFF,0,0x75,0x5F};
+ auto at=[address](size_t offset) {return reinterpret_cast<const uint8_t *>(address+offset);};
+ bool ready=size>0x73400 && patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size)==address+0x6E8CC;
+ patcher.clearError();
+ ready=ready && !memcmp(at(0x6E8CC),head,sizeof(head)) && !memcmp(at(0x6EE52),view,sizeof(view)) &&
+  !memcmp(at(0x6EE5A),surface,sizeof(surface)) && !memcmp(at(0x6EE65),copy,sizeof(copy)) &&
+  !memcmp(at(0x731A1),onlyFirst,sizeof(onlyFirst));
+ if(!ready)return false;
+ // Both linked calls must reach the same accessor, directly or by one stub.
+ // Unlinked displacements resolve to two different addresses here.
+ int32_t a,b;memcpy(&a,at(0x6EE56),sizeof(a));memcpy(&b,at(0x6EE61),sizeof(b));
+ const auto first=address+0x6EE5A+a,second=address+0x6EE65+b;
+ if(first!=second || (first>=address+0x6E8CC && first<address+0x6EFC0))return false;
+ planePitchRecord=reinterpret_cast<uint8_t *(*)(const void *)>(first);
+ KernelPatcher::RouteRequest route[] {{symbol,planePitchInitialize,planePitchOriginal}};
+ ready=patcher.routeMultiple(index,route,arrsize(route),address,size);
+ patcher.clearError();return ready;
 }
 // Constructor return is before scheduler submission. This covers fresh RCS
 // images and safe-image clones; beginReset later restores the qualified image.
@@ -13568,6 +13618,8 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			}
 			tglContextCacheEnabled=contextCacheRequested && contextCacheOK;
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLContextCacheIndirectReady",tglContextCacheEnabled);
+			if(checkKernelArgument("-wex-plane-pitch"))
+				IORegistryEntry::getRegistryRoot()->setProperty("WEXPlanePitchReady",installPlanePitch(patcher,index,address,size));
 			// The native RCS constructor initializes RPCS with ENABLE alone.
 			// Request the one TGL slice explicitly, as intel_sseu_make_rpcs does.
 			// Preserve the instruction and native ownership/lifetime of the image.
