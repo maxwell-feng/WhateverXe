@@ -145,6 +145,7 @@
   ],
   "-wex-noaccel": [],
   "-wex-plane-pitch": [],
+  "-wex-mtl-btprefetch": [],
   "-wex-display-trace": [],
   "-wex-adlp-readout": [],
   "-wex-adlp-load-only": [],
