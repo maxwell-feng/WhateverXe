@@ -55,20 +55,26 @@ bool allowed(void *vnode, bool executable) {
     return !error && XeDataPolicy::service(path, client);
 }
 int checkOpen(void *cred, void *vnode, void *label, int mode) {
-    const int result = originalOpen(cred, vnode, label, mode);
-    if (result == 1 && XeDataPolicy::readOnly(mode) && allowed(vnode, false)) {
+    // Admit the exact compiler/WebKit paths before Sandbox.kext's hook runs.
+    // Its original hook logs deny(1) before this wrapper can override the
+    // result, so calling it first made every admitted access look like a
+    // sandbox failure in the kernel log. Non-admitted paths still delegate
+    // unchanged, including every other sandbox and MAC policy.
+    if (XeDataPolicy::readOnly(mode) && allowed(vnode, false)) {
         if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("wex", "GPU Data read admitted");
         return 0;
     }
-    return result;
+    return originalOpen(cred, vnode, label, mode);
 }
 int checkMap(void *cred, void *file, void *label, int prot, int flags, uint64_t offset, int *maxprot) {
-    const int result = originalMap(cred, file, label, prot, flags, offset, maxprot);
-    if (result == 1 && XeDataPolicy::executeOnly(prot, flags) && allowed(fileVnode(file), true)) {
+    // Only the exact read-execute private maps admitted by XeDataPolicy skip
+    // Sandbox.kext's hook. AMFI is a separate MAC policy and still validates
+    // every executable mapping; other mappings keep their original result.
+    if (XeDataPolicy::executeOnly(prot, flags) && allowed(fileVnode(file), true)) {
         if (OSIncrementAtomic(&mapGrants) < 4) SYSLOG("wex", "GPU Data executable map admitted");
         return 0;
     }
-    return result; // Preserve maxprot and every other MAC policy, including AMFI.
+    return originalMap(cred, file, label, prot, flags, offset, maxprot);
 }
 }
 

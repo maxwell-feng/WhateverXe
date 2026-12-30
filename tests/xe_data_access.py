@@ -3,10 +3,12 @@
 import pathlib, re, subprocess, sys, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root/'WhateverXe/kern_xe_data_access.cpp').read_text()
-functions = source[source.index('bool knownOS()'):source.index('int checkOpen(')]
+functions = source[source.index('bool knownOS()'):source.index('void XeDataAccess::init()')]
+functions = functions[:functions.rindex('}')]  # drop the source namespace close
 harness = r'''
 #include "kern_xe_data_policy.hpp"
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 namespace KernelVersion { enum { Catalina=19, BigSur, Monterey, Ventura, Sonoma, Sequoia, Tahoe }; }
@@ -26,6 +28,15 @@ int getValid(void*) { return valid; }
 const char *(*signingIdentity)(void*)=getIdentity;
 int (*platformBinary)(void*)=getPlatform;
 int (*signatureValid)(void*)=getValid;
+int origOpenCalls=0, origMapCalls=0, origOpenResult=1, origMapResult=1;
+int mockOpen(void*,void*,void*,int) { ++origOpenCalls; return origOpenResult; }
+int mockMap(void*,void*,void*,int,int,uint64_t,int*) { ++origMapCalls; return origMapResult; }
+int (*originalOpen)(void*,void*,void*,int)=mockOpen;
+int (*originalMap)(void*,void*,void*,int,int,uint64_t,int*)=mockMap;
+volatile int readGrants=0, mapGrants=0;
+void *fileVnode(void*) { return (void*)1; }
+inline int OSIncrementAtomic(volatile int *value) { return (*value)++; }
+#define SYSLOG(...) ((void)0)
 '''+functions+r'''
 int main(int argc, char **argv) {
     for (int i=1; i<argc; ++i) {
@@ -63,7 +74,28 @@ int main(int argc, char **argv) {
     for(version=20;version<=25;++version) assert(allowed((void*)1,true)==(version>=23));
     imagePath="/tmp/MTLCompilerService"; assert(!allowed((void*)1,true));
     assert(imageReads==releases);
-    puts("PASS: production access decision, six OS gates, relocation, trust failures, compiler boundary");
+    // Admitted compiler/WebKit paths are granted before Sandbox.kext's hook
+    // runs, so its original hook no longer logs deny(1) for allowed access.
+    // Other paths and unrelated open/map modes still delegate unchanged.
+    version=25; target="/Library/GPUBundles/XeCompilerAdapter.bundle/Contents/MacOS/adapter.dylib";
+    imagePath="/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService";
+    origOpenCalls=origMapCalls=0; origOpenResult=origMapResult=1; int maxprot=7;
+    assert(checkOpen(nullptr,(void*)1,nullptr,1)==0);
+    assert(origOpenCalls==0);
+    assert(checkMap(nullptr,(void*)9,nullptr,5,2,0,&maxprot)==0);
+    assert(origMapCalls==0);
+    assert(checkOpen(nullptr,(void*)1,nullptr,2)==1);
+    assert(origOpenCalls==1);
+    assert(checkMap(nullptr,(void*)9,nullptr,3,2,0,&maxprot)==1);
+    assert(origMapCalls==1);
+    target="/tmp/unlisted";
+    assert(checkOpen(nullptr,(void*)1,nullptr,1)==1);
+    assert(origOpenCalls==2);
+    assert(checkMap(nullptr,(void*)9,nullptr,5,2,0,&maxprot)==1);
+    assert(origMapCalls==2);
+    target="/Library/GPUBundles/XeCompilerAdapter.bundle/Contents/MacOS/adapter.dylib";
+    assert(imageReads==releases);
+    puts("PASS: production access decision, six OS gates, relocation, trust failures, compiler boundary, early sandbox admission");
 }
 '''
 def va_dependencies(expanded):
